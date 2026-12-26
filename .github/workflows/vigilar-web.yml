@@ -1,0 +1,51 @@
+name: Vigilar aadlexport.com
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      simulacro:
+        description: Simular una caída para probar el aviso
+        type: boolean
+        default: false
+
+permissions:
+  issues: write
+
+concurrency: vigilar-web
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SIMULACRO: ${{ inputs.simulacro }}
+    steps:
+      - name: Revisar la web y avisar
+        run: |
+          web=https://aadlexport.com
+          [ "$SIMULACRO" = true ] && web=https://aadlexport.invalid
+          revisar() {
+            pagina=$(curl -sL -o pagina.html -m 30 -w '%{http_code}' "$web/?vigilancia=$RANDOM") || true
+            app=$(curl -s -o /dev/null -m 30 -w '%{http_code}' -X POST "$web/wp-json/aadl-cotizaciones/v1/sync") || true
+            echo "Página: $pagina. App: $app."
+            # sin clave, el servicio de la app responde 401: eso indica que funciona
+            [ "$pagina" = 200 ] && grep -qi 'AADL EXPORT' pagina.html && [ "$app" = 401 ]
+          }
+          bien=no
+          for i in 1 2 3; do
+            if revisar; then bien=si; break; fi
+            [ "$i" = 3 ] || sleep 45
+          done
+          hora=$(TZ=America/Lima date '+%d/%m/%Y %H:%M')
+          aviso=$(gh issue list --state open --limit 50 --json number,title,author --jq '[.[] | select(.author.is_bot and (.title | startswith("aadlexport.com no responde")))][0].number // empty')
+          if [ "$bien" = no ] && [ -z "$aviso" ]; then
+            [ "$SIMULACRO" = true ] && nota=' (PRUEBA)' || nota=''
+            gh issue create --title "aadlexport.com no responde$nota" --body "@$GITHUB_REPOSITORY_OWNER, la web falló tres revisiones seguidas$nota. Hora de Lima: $hora. Código de la página: $pagina. Código de la app: $app. Sigue el plan de contingencia y no restaures ni borres nada todavía."
+          elif [ "$bien" = si ] && [ -n "$aviso" ]; then
+            gh issue comment "$aviso" --body "@$GITHUB_REPOSITORY_OWNER, la web volvió a responder. Hora de Lima: $hora."
+            gh issue close "$aviso"
+          fi
